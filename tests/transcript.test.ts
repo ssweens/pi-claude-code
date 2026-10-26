@@ -69,6 +69,51 @@ test("prepares replay frames and groups tool results", () => {
   assert.equal(frames[2]?.shouldQuery, undefined);
 });
 
+test("rewrites unsafe replay tool IDs and their matching results", () => {
+  const unsafeId = "call_example|ctc_example";
+  const assistant: AssistantMessage = {
+    role: "assistant",
+    api: "test",
+    provider: "openai-codex",
+    model: "gpt-6.1-sol",
+    content: [
+      { type: "toolCall", id: unsafeId, name: "codemode", arguments: {} },
+      { type: "toolCall", id: "pi_tool_0", name: "codemode", arguments: {} },
+    ],
+    usage,
+    stopReason: "toolUse",
+    timestamp: 1,
+  };
+  const messages: Message[] = [
+    { role: "user", content: "run", timestamp: 0 },
+    assistant,
+    {
+      role: "toolResult",
+      toolCallId: unsafeId,
+      toolName: "codemode",
+      content: [{ type: "text", text: "A" }],
+      isError: false,
+      timestamp: 2,
+    },
+    {
+      role: "toolResult",
+      toolCallId: "pi_tool_0",
+      toolName: "codemode",
+      content: [{ type: "text", text: "B" }],
+      isError: false,
+      timestamp: 2,
+    },
+  ];
+
+  const frames = prepareFrames(messages);
+  const rewrittenId = (frames[1]?.message.content[0] as { id: string }).id;
+  assert.match(rewrittenId, /^[A-Za-z0-9_-]+$/u);
+  assert.equal(rewrittenId, "pi_tool_1");
+  assert.equal((frames[1]?.message.content[1] as { id: string }).id, "pi_tool_0");
+  assert.equal((frames[2]?.message.content[0] as { tool_use_id: string }).tool_use_id, rewrittenId);
+  assert.equal((frames[2]?.message.content[1] as { tool_use_id: string }).tool_use_id, "pi_tool_0");
+});
+
 test("replays native signed blocks only while the visible projection is unchanged", () => {
   const assistant: AssistantMessage = {
     role: "assistant",

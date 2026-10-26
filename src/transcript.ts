@@ -178,6 +178,52 @@ function assistantContent(message: AssistantMessage): NativeContentBlock[] {
   return canonicalAssistantContent(message);
 }
 
+const SAFE_TOOL_USE_ID = /^[A-Za-z0-9_-]+$/u;
+
+type ToolIdField = "id" | "tool_use_id";
+
+function toolIdField(block: unknown): ToolIdField | undefined {
+  if (!block || typeof block !== "object") return undefined;
+  const type = (block as { type?: unknown }).type;
+  if (type === "tool_use") return "id";
+  if (type === "tool_result") return "tool_use_id";
+  return undefined;
+}
+
+function normalizeReplayToolIds(frames: NativeFrame[]): void {
+  const occupiedIds = new Set<string>();
+  for (const frame of frames) {
+    for (const content of frame.message.content) {
+      const field = toolIdField(content);
+      if (!field || !content || typeof content !== "object") continue;
+      const id = (content as Record<string, unknown>)[field];
+      if (typeof id === "string" && SAFE_TOOL_USE_ID.test(id)) occupiedIds.add(id);
+    }
+  }
+
+  const aliases = new Map<string, string>();
+  let nextId = 0;
+  for (const frame of frames) {
+    for (const content of frame.message.content) {
+      const field = toolIdField(content);
+      if (!field || !content || typeof content !== "object") continue;
+      const block = content as Record<string, unknown>;
+      const id = block[field];
+      if (typeof id !== "string" || SAFE_TOOL_USE_ID.test(id)) continue;
+
+      let alias = aliases.get(id);
+      if (!alias) {
+        do {
+          alias = `pi_tool_${nextId++}`;
+        } while (occupiedIds.has(alias));
+        aliases.set(id, alias);
+        occupiedIds.add(alias);
+      }
+      block[field] = alias;
+    }
+  }
+}
+
 export function prepareFrames(messages: Message[]): NativeFrame[] {
   const frames: NativeFrame[] = [];
 
@@ -213,6 +259,9 @@ export function prepareFrames(messages: Message[]): NativeFrame[] {
       frames.push({ type: role, message: { role, content: blocks } });
     }
   }
+
+  // Normalize only the wire transcript; preserve Pi's original tool IDs.
+  normalizeReplayToolIds(frames);
 
   const final = frames.at(-1);
   if (!final || final.type !== "user" || final.message.content.length === 0) {

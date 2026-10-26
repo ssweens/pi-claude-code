@@ -48,8 +48,10 @@ to the assistant message as a `claude-code.rate-limit` diagnostic.
 Linear conversations may reuse a warm Claude Code process. Only exact linear
 continuations reuse one. Branches, edits, configuration changes, errors, and
 tool-use boundaries fall back to a fresh process, which replays Pi's full
-conversation. At most two processes are retained, and no process is retained
-for more than five minutes.
+conversation. Replay aliases tool IDs outside Anthropic's allowed character
+set and applies the same alias to each matching tool result; Pi's stored IDs
+remain unchanged. At most two processes are retained, and no process is
+retained for more than five minutes.
 
 ## Local turn relay
 
