@@ -4,12 +4,14 @@ import type { AssistantMessage, Message, Model, Tool } from "@earendil-works/pi-
 import {
   buildExtraBody,
   getInitialSystemMessages,
+  isDeclarableToolName,
   makeReplayDiagnostic,
   normalizeInputSchema,
   prepareFrames,
   prepareMessages,
   prepareNativeTranscript,
   prepareTools,
+  resolveDeclaredToolName,
   TOOL_PREFIX,
 } from "../src/transcript.ts";
 
@@ -303,4 +305,273 @@ test("normalizes foreign tool call ids and drops foreign reasoning before replay
   assert.match(toolUse[1]!.id, /^[a-zA-Z0-9_-]{1,64}$/u);
   assert.equal((frames[2]?.message.content[0] as { tool_use_id: string }).tool_use_id, toolUse[1]!.id);
   assert.deepEqual(messages, original);
+});
+
+test("drops errored and aborted assistant turns without mutating source history", () => {
+  const model = {
+    id: "claude-fable-5-1",
+    api: "claude-code-stream-json",
+    provider: "claude-code",
+    input: ["text", "image"],
+  } as unknown as Model<any>;
+  const messages: Message[] = [
+    { role: "user", content: "inspect", timestamp: 0 },
+    {
+      role: "assistant",
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      content: [
+        { type: "thinking", thinking: "ok", thinkingSignature: "sig-1" },
+        { type: "toolCall", id: "toolu_done", name: "bash", arguments: { command: "ls" } },
+      ],
+      usage,
+      stopReason: "toolUse",
+      timestamp: 1,
+    },
+    {
+      role: "toolResult",
+      toolCallId: "toolu_done",
+      toolName: "bash",
+      content: [{ type: "text", text: "ok" }],
+      isError: false,
+      timestamp: 2,
+    },
+    {
+      role: "assistant",
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      content: [
+        { type: "thinking", thinking: "aborted", thinkingSignature: "sig-2" },
+        { type: "toolCall", id: "toolu_aborted", name: "bash", arguments: {} },
+      ],
+      usage,
+      stopReason: "aborted",
+      errorMessage: "Operation aborted",
+      timestamp: 3,
+    },
+    {
+      role: "assistant",
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      content: [{ type: "toolCall", id: "toolu_errored", name: "read", arguments: { path: "a" } }],
+      usage,
+      stopReason: "error",
+      errorMessage: "stream failed",
+      timestamp: 4,
+    },
+    {
+      role: "toolResult",
+      toolCallId: "toolu_errored",
+      toolName: "read",
+      content: [{ type: "text", text: "stale" }],
+      isError: true,
+      timestamp: 5,
+    },
+    { role: "user", content: "continue", timestamp: 6 },
+  ];
+  const original = structuredClone(messages);
+
+  const prepared = prepareMessages(messages, model);
+  assert.deepEqual(
+    prepared.map((message) => message.role),
+    ["user", "assistant", "toolResult", "user"],
+  );
+  const frames = prepareFrames(prepared);
+  assert.equal(frames.length, 3);
+  assert.deepEqual(frames[2]?.message.content, [
+    { type: "tool_result", tool_use_id: "toolu_done", content: "ok", is_error: false },
+    { type: "text", text: "continue" },
+  ]);
+  assert.deepEqual(messages, original);
+});
+
+test("synthesizes error tool results for unanswered tool calls and holds system updates", () => {
+  const model = {
+    id: "claude-opus-5-5",
+    api: "claude-code-stream-json",
+    provider: "claude-code",
+    input: ["text", "image"],
+  } as unknown as Model<any>;
+  const alpha = {
+    name: "alpha",
+    description: "alpha",
+    parameters: { type: "object", properties: {} },
+  } as unknown as Tool;
+  const beta = {
+    name: "beta",
+    description: "beta",
+    parameters: { type: "object", properties: {} },
+  } as unknown as Tool;
+  const foreignId = "call_foreign|fc_" + "y".repeat(80);
+  const messages: Message[] = [
+    { role: "system", content: "base", toolsAdded: [alpha], timestamp: 0 },
+    { role: "user", content: "first", timestamp: 1 },
+    {
+      role: "assistant",
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      content: [
+        { type: "toolCall", id: "toolu_answered", name: "alpha", arguments: {} },
+        { type: "toolCall", id: "toolu_missing", name: "alpha", arguments: {} },
+      ],
+      usage,
+      stopReason: "toolUse",
+      timestamp: 2,
+    },
+    {
+      role: "user",
+      content: [{ type: "text", text: "   " }],
+      timestamp: 3,
+    },
+    {
+      role: "toolResult",
+      toolCallId: "toolu_answered",
+      toolName: "alpha",
+      content: [{ type: "text", text: "real result" }],
+      isError: false,
+      timestamp: 4,
+    },
+    { role: "system", content: "beta added", toolsAdded: [beta], timestamp: 5 },
+    { role: "user", content: "steer", timestamp: 6 },
+    {
+      role: "assistant",
+      api: "openai-responses",
+      provider: "openai",
+      model: "gpt-5",
+      content: [{ type: "toolCall", id: foreignId, name: "beta", arguments: {} }],
+      usage,
+      stopReason: "toolUse",
+      timestamp: 7,
+    },
+    {
+      role: "assistant",
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      content: [{ type: "text", text: "recovered" }],
+      usage,
+      stopReason: "stop",
+      timestamp: 8,
+    },
+    { role: "user", content: "final", timestamp: 9 },
+  ];
+
+  const prepared = prepareMessages(messages, model);
+  assert.deepEqual(
+    prepared.map((message) => message.role),
+    ["system", "user", "assistant", "toolResult", "toolResult", "system", "user", "assistant", "toolResult", "assistant", "user"],
+  );
+  const native = prepareNativeTranscript(prepared, true)!;
+  assert.equal(native.systemInjections[0]?.beforeAssistant, 1);
+
+  const frames = prepareFrames(prepared);
+  assert.deepEqual(
+    frames[2]?.message.content,
+    [
+      { type: "tool_result", tool_use_id: "toolu_answered", content: "real result", is_error: false },
+      { type: "tool_result", tool_use_id: "toolu_missing", content: "No result provided", is_error: true },
+      { type: "text", text: "steer" },
+    ],
+  );
+  const normalizedForeignId = (frames[3]?.message.content[0] as { id: string }).id;
+  assert.match(normalizedForeignId, /^[a-zA-Z0-9_-]{1,64}$/u);
+  assert.deepEqual(frames[4]?.message.content, [
+    { type: "tool_result", tool_use_id: normalizedForeignId, content: "No result provided", is_error: true },
+  ]);
+});
+
+test("tags assistant replay frames with model and omits images from error tool results", () => {
+  const frames = prepareFrames(
+    [
+      { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 },
+      {
+        role: "assistant",
+        api: "anthropic-messages",
+        provider: "claude-code",
+        model: "claude-sonnet-5-5",
+        responseModel: "claude-sonnet-5-5",
+        content: [
+          { type: "thinking", thinking: "reason", thinkingSignature: "sig_1" },
+          { type: "toolCall", id: "toolu_1", name: "Bash", arguments: { command: "ls" } },
+        ],
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "toolUse",
+        timestamp: 2,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "toolu_1",
+        toolName: "bash",
+        isError: true,
+        content: [
+          { type: "text", text: "permission denied" },
+          { type: "image", data: "AAAA", mimeType: "image/png" },
+        ],
+        timestamp: 3,
+      },
+    ],
+    new Map([["bash", "bash"]]),
+  );
+
+  assert.equal(frames[1]?.type, "assistant");
+  assert.equal(frames[1]?.message.model, "claude-sonnet-5-5");
+  assert.deepEqual(frames[1]?.message.content, [
+    { type: "thinking", thinking: "reason", signature: "sig_1" },
+    { type: "tool_use", id: "toolu_1", name: "mcp__pi__bash", input: { command: "ls" } },
+  ]);
+  assert.deepEqual(frames[2]?.message.content, [
+    {
+      type: "tool_result",
+      tool_use_id: "toolu_1",
+      content: "permission denied",
+      is_error: true,
+    },
+  ]);
+});
+
+test("skips undeclarable or duplicate tools without failing native transcript planning", () => {
+  const longName = "mcp__very_long_server_name__extremely_long_tool_identifier_over_50";
+  assert.equal(isDeclarableToolName(longName), false);
+  assert.equal(isDeclarableToolName("read"), true);
+
+  const prepared = prepareTools([
+    { name: "Read", description: "read", parameters: { type: "object", properties: {} } as never },
+    { name: "read", description: "dup casing", parameters: { type: "object", properties: {} } as never },
+    { name: longName, description: "too long", parameters: { type: "object", properties: {} } as never },
+  ]);
+  assert.deepEqual([...prepared.names], ["Read"]);
+  assert.deepEqual(prepared.skippedTools, ["read", longName]);
+  assert.equal(resolveDeclaredToolName("mcp__pi__read", prepared.canonicalNames), "Read");
+  assert.equal(resolveDeclaredToolName("READ", prepared.canonicalNames), "Read");
+
+  const readTool = { name: "read", description: "read", parameters: { type: "object", properties: {} } as never };
+  const skippedTool = { name: longName, description: "too long", parameters: { type: "object", properties: {} } as never };
+  const plan = prepareNativeTranscript(
+    [
+      {
+        role: "system",
+        content: "sys",
+        toolsAdded: [readTool, skippedTool],
+        timestamp: 1,
+      },
+      { role: "user", content: [{ type: "text", text: "go" }], timestamp: 2 },
+    ],
+    true,
+  );
+  assert.ok(plan);
+  assert.deepEqual(
+    plan.requestTools.map((tool) => tool.name),
+    ["mcp__pi__read", "__pi_deferred_placeholder__"],
+  );
 });

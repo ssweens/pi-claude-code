@@ -8,16 +8,36 @@ function copy<T>(value: T): T {
   return structuredClone(value);
 }
 
+function systemHasOutputConfig(body: Buffer): boolean {
+  try {
+    const parsed = JSON.parse(body.toString("utf8")) as { messages?: unknown };
+    if (!Array.isArray(parsed.messages)) return false;
+    return parsed.messages.some(
+      (message) =>
+        !!message &&
+        typeof message === "object" &&
+        (message as { role?: unknown }).role === "system" &&
+        (message as { output_config?: unknown }).output_config !== undefined,
+    );
+  } catch {
+    return false;
+  }
+}
+
 export class AnthropicCapture {
   message?: NativeMessage;
   complete = false;
   /** Error reported inside an otherwise successful (HTTP 200) event stream. */
   error?: string;
+  errorType?: string;
   private pending = "";
   private readonly decoder = new TextDecoder();
   private readonly argumentsByIndex = new Map<number, string>();
+  private readonly onEvent?: (event: AnthropicStreamEvent) => void;
 
-  constructor(private readonly onEvent?: (event: AnthropicStreamEvent) => void) {}
+  constructor(onEvent?: (event: AnthropicStreamEvent) => void) {
+    this.onEvent = onEvent;
+  }
 
   feed(chunk: Uint8Array): void {
     this.pending += this.decoder.decode(chunk, { stream: true });
@@ -88,6 +108,7 @@ export class AnthropicCapture {
         break;
       case "error": {
         const { type, message } = event.error ?? {};
+        this.errorType = type;
         this.error = [type, message].filter(Boolean).join(": ") || "unknown stream error";
         break;
       }
@@ -141,8 +162,11 @@ export class TurnRelay {
   requestBody?: Buffer;
 
   private readonly upstream: URL;
+  private readonly timeoutMs: number;
   private readonly prefix = `/turn/${randomBytes(32).toString("base64url")}`;
   private readonly server: http.Server;
+  private readonly httpAgent: http.Agent;
+  private readonly httpsAgent: https.Agent;
   private readonly sockets = new Set<Destroyable>();
   private readonly active = new Set<Promise<void>>();
   private cancelled = false;
@@ -153,11 +177,15 @@ export class TurnRelay {
 
   constructor(
     upstream = "https://api.anthropic.com",
-    private readonly timeoutMs = 180_000,
+    timeoutMs = 180_000,
     onEvent?: (event: AnthropicStreamEvent) => void,
     transformRequest?: (body: Buffer) => Buffer,
     requestBetas: string[] = [],
   ) {
+    this.timeoutMs = timeoutMs;
+    const agentOptions = { keepAlive: true, autoSelectFamilyAttemptTimeout: 5_000 };
+    this.httpAgent = new http.Agent(agentOptions);
+    this.httpsAgent = new https.Agent(agentOptions);
     this.upstream = new URL(upstream);
     const loopback = ["127.0.0.1", "::1", "localhost"].includes(this.upstream.hostname);
     if (
@@ -251,6 +279,8 @@ export class TurnRelay {
       this.server.close(() => resolve());
     });
     await this.settled();
+    this.httpAgent.destroy();
+    this.httpsAgent.destroy();
   }
 
   private async handle(request: http.IncomingMessage, response: http.ServerResponse): Promise<void> {
@@ -276,6 +306,7 @@ export class TurnRelay {
     this.sockets.add(response);
 
     let upstreamRequest: http.ClientRequest | undefined;
+    let upstreamCompleted = false;
     try {
       let body = await this.readBody(request);
       this.originalRequestBody = Buffer.from(body);
@@ -289,20 +320,23 @@ export class TurnRelay {
       }
       headers["accept-encoding"] = "identity";
       headers["content-length"] = body.length;
-      if (this.requestBetas.length > 0) {
-        const existing = Array.isArray(headers["anthropic-beta"])
-          ? headers["anthropic-beta"].join(",")
-          : String(headers["anthropic-beta"] ?? "");
-        headers["anthropic-beta"] = [
-          ...new Set([
-            ...existing.split(",").map((value) => value.trim()).filter(Boolean),
-            ...this.requestBetas,
-          ]),
-        ].join(",");
+      const existingBeta = Array.isArray(headers["anthropic-beta"])
+        ? headers["anthropic-beta"].join(",")
+        : String(headers["anthropic-beta"] ?? "");
+      const betas = existingBeta.split(",").map((value) => value.trim()).filter(Boolean);
+      for (const beta of this.requestBetas) betas.push(beta);
+      if (
+        systemHasOutputConfig(body) &&
+        !betas.includes("per-turn-control-2026-07-01") &&
+        !betas.includes("mid-conversation-output-config-2026-07-01")
+      ) {
+        betas.push("per-turn-control-2026-07-01");
       }
+      if (betas.length > 0) headers["anthropic-beta"] = [...new Set(betas)].join(",");
 
       const pathPrefix = this.upstream.pathname.replace(/\/$/u, "");
-      const transport = this.upstream.protocol === "https:" ? https : http;
+      const isHttps = this.upstream.protocol === "https:";
+      const transport = isHttps ? https : http;
       upstreamRequest = transport.request({
         protocol: this.upstream.protocol,
         hostname: this.upstream.hostname,
@@ -310,6 +344,7 @@ export class TurnRelay {
         method: "POST",
         path: `${pathPrefix}/v1/messages${requestUrl.search}`,
         headers,
+        agent: isHttps ? this.httpsAgent : this.httpAgent,
         timeout: this.timeoutMs,
       });
       this.sockets.add(upstreamRequest);
@@ -340,6 +375,7 @@ export class TurnRelay {
         if (!response.write(chunk)) await this.waitForDrain(response);
       }
       if (this.status === 200) this.capture.finish();
+      upstreamCompleted = true;
       response.end();
     } catch (error) {
       this.failure = describeFailure(error);
@@ -350,7 +386,7 @@ export class TurnRelay {
       if (upstreamRequest) this.sockets.delete(upstreamRequest);
       this.sockets.delete(request);
       this.sockets.delete(response);
-      upstreamRequest?.destroy();
+      if (!upstreamCompleted) upstreamRequest?.destroy();
     }
   }
 

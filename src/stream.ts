@@ -125,11 +125,90 @@ function comparableContent(content: AssistantMessage["content"]): unknown[] {
 // Claude can name a tool that Pi never declared. Pi's agent loop answers that
 // with a "not found" tool result the model can recover from, so the name passes
 // through rather than failing the turn.
-function piToolName(nativeName: string): string {
-  return nativeName.startsWith(TOOL_PREFIX) ? nativeName.slice(TOOL_PREFIX.length) : nativeName;
+function piToolName(nativeName: string, canonicalToolNames?: ReadonlyMap<string, string>): string {
+  const stripped = nativeName.startsWith(TOOL_PREFIX) ? nativeName.slice(TOOL_PREFIX.length) : nativeName;
+  return canonicalToolNames?.get(stripped.toLowerCase()) ?? stripped;
 }
 
-function nativeContent(content: NativeContentBlock[]): AssistantMessage["content"] {
+function schemaTypes(schema: Record<string, unknown>): Set<string> {
+  const types = new Set<string>();
+  if (typeof schema.type === "string") types.add(schema.type);
+  else if (Array.isArray(schema.type)) {
+    for (const entry of schema.type) {
+      if (typeof entry === "string") types.add(entry);
+    }
+  }
+  return types;
+}
+
+function coerceSchemaValue(value: unknown, schema: Record<string, unknown> | undefined): unknown {
+  if (!schema || typeof schema !== "object") return value;
+  const expected = schemaTypes(schema);
+  if (typeof value === "string" && (expected.has("array") || expected.has("object"))) {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (expected.has("array") && Array.isArray(parsed)) {
+          return coerceSchemaValue(parsed, schema);
+        }
+        if (expected.has("object") && parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return coerceSchemaValue(parsed, schema);
+        }
+      } catch {
+        // Leave unparseable JSON strings intact for tool-level validation errors.
+      }
+    }
+  }
+  if (Array.isArray(value) && schema.items && typeof schema.items === "object") {
+    const itemSchema = schema.items as Record<string, unknown>;
+    return value.map((item) => coerceSchemaValue(item, itemSchema));
+  }
+  if (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    schema.properties &&
+    typeof schema.properties === "object"
+  ) {
+    const properties = schema.properties as Record<string, unknown>;
+    const record = value as Record<string, unknown>;
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const [key, propValue] of Object.entries(record)) {
+      const propSchema = properties[key];
+      const next =
+        propSchema && typeof propSchema === "object"
+          ? coerceSchemaValue(propValue, propSchema as Record<string, unknown>)
+          : propValue;
+      if (next !== propValue) changed = true;
+      out[key] = next;
+    }
+    return changed ? out : value;
+  }
+  return value;
+}
+
+function coerceToolArguments(
+  args: ToolCall["arguments"],
+  toolName: string,
+  toolSchemas?: ReadonlyMap<string, Record<string, unknown>>,
+): ToolCall["arguments"] {
+  const schema = toolSchemas?.get(toolName);
+  if (!schema || !args || typeof args !== "object") return args;
+  return coerceSchemaValue(args, schema) as ToolCall["arguments"];
+}
+
+function resolveSessionCwd(options?: SimpleStreamOptions): string {
+  const candidate = (options as { cwd?: unknown } | undefined)?.cwd;
+  return typeof candidate === "string" && candidate.trim().length > 0 ? candidate : process.cwd();
+}
+
+function nativeContent(
+  content: NativeContentBlock[],
+  canonicalToolNames?: ReadonlyMap<string, string>,
+  toolSchemas?: ReadonlyMap<string, Record<string, unknown>>,
+): AssistantMessage["content"] {
   const converted: AssistantMessage["content"] = [];
   for (const block of content) {
     if (block.type === "text") {
@@ -148,7 +227,13 @@ function nativeContent(content: NativeContentBlock[]): AssistantMessage["content
         redacted: true,
       });
     } else if (block.type === "tool_use") {
-      converted.push({ type: "toolCall", id: block.id, name: piToolName(block.name), arguments: block.input as never });
+      const name = piToolName(block.name, canonicalToolNames);
+      converted.push({
+        type: "toolCall",
+        id: block.id,
+        name,
+        arguments: coerceToolArguments((block.input ?? {}) as ToolCall["arguments"], name, toolSchemas),
+      });
     }
   }
   return converted;
@@ -157,17 +242,31 @@ function nativeContent(content: NativeContentBlock[]): AssistantMessage["content
 class EventTranslator {
   private readonly nativeToContent = new Map<number, number>();
   private sawContentEvent = false;
+  private readonly model: Model<any>;
+  private readonly output: AssistantMessage;
+  private readonly stream: AssistantMessageEventStream;
+  private readonly canonicalToolNames?: ReadonlyMap<string, string>;
+  private readonly toolSchemas?: ReadonlyMap<string, Record<string, unknown>>;
 
   constructor(
-    private readonly model: Model<any>,
-    private readonly output: AssistantMessage,
-    private readonly stream: AssistantMessageEventStream,
-  ) {}
+    model: Model<any>,
+    output: AssistantMessage,
+    stream: AssistantMessageEventStream,
+    canonicalToolNames?: ReadonlyMap<string, string>,
+    toolSchemas?: ReadonlyMap<string, Record<string, unknown>>,
+  ) {
+    this.model = model;
+    this.output = output;
+    this.stream = stream;
+    this.canonicalToolNames = canonicalToolNames;
+    this.toolSchemas = toolSchemas;
+  }
 
   event(event: AnthropicStreamEvent): void {
     switch (event.type) {
       case "message_start":
         if (event.message.id) this.output.responseId = event.message.id;
+        if (event.message.model) this.output.responseModel = event.message.model;
         updateUsage(this.output, this.model, event.message.usage);
         break;
       case "content_block_start":
@@ -197,7 +296,7 @@ class EventTranslator {
     usage: NativeUsage,
     initialSystemMessages?: unknown[],
   ): void {
-    const authoritative = nativeContent(message.content);
+    const authoritative = nativeContent(message.content, this.canonicalToolNames, this.toolSchemas);
     if (!this.sawContentEvent) {
       this.emitComplete(authoritative);
     } else if (JSON.stringify(comparableContent(this.output.content)) !== JSON.stringify(comparableContent(authoritative))) {
@@ -205,6 +304,7 @@ class EventTranslator {
     }
 
     if (message.id) this.output.responseId = message.id;
+    if (message.model) this.output.responseModel = message.model;
     updateUsage(this.output, this.model, usage);
     this.output.rawStopReason = message.stop_reason ?? undefined;
     const mapped = mapStopReason(message.stop_reason);
@@ -241,11 +341,12 @@ class EventTranslator {
       } as IndexedThinking);
       this.stream.push({ type: "thinking_start", contentIndex, partial: this.output });
     } else if (native.type === "tool_use") {
+      const name = piToolName(native.name, this.canonicalToolNames);
       this.output.content.push({
         type: "toolCall",
         id: native.id,
-        name: piToolName(native.name),
-        arguments: (native.input ?? {}) as ToolCall["arguments"],
+        name,
+        arguments: coerceToolArguments((native.input ?? {}) as ToolCall["arguments"], name, this.toolSchemas),
         nativeIndex,
         partialJson: "",
       } as IndexedToolCall);
@@ -285,7 +386,11 @@ class EventTranslator {
     } else if (block.type === "thinking") {
       this.stream.push({ type: "thinking_end", contentIndex, content: block.thinking, partial: this.output });
     } else {
-      block.arguments = parseArguments(block.partialJson, block.arguments);
+      block.arguments = coerceToolArguments(
+        parseArguments(block.partialJson, block.arguments),
+        block.name,
+        this.toolSchemas,
+      );
       delete (block as Partial<IndexedToolCall>).partialJson;
       this.stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: this.output });
     }
@@ -359,20 +464,30 @@ export function streamClaudeCode(
           : ""
         : getCurrentSystemPrompt(transcript.messages);
       const tools = getCurrentTools(transcript.messages);
-      const frames = prepareFrames(transcript.messages);
-      const initialSystemMessages = getInitialSystemMessages(transcript.messages);
       const preparedTools = prepareTools(tools);
+      const frames = prepareFrames(transcript.messages, preparedTools.canonicalNames);
+      const initialSystemMessages = getInitialSystemMessages(transcript.messages);
+      const effectiveOptions =
+        options?.maxTokens !== undefined || !(model.maxTokens > 0)
+          ? options
+          : { ...options, maxTokens: model.maxTokens };
       const extraBody = buildExtraBody(
         model.id,
         nativeTranscript?.requestTools ?? preparedTools.nativeTools,
-        options,
+        effectiveOptions,
       );
-      const translator = new EventTranslator(model, output, stream);
+      const translator = new EventTranslator(
+        model,
+        output,
+        stream,
+        preparedTools.canonicalNames,
+        preparedTools.schemas,
+      );
 
       stream.push({ type: "start", partial: output });
       const response = await runClaudeRequest({
         model: nativeModel(model.id),
-        cwd: process.cwd(),
+        cwd: resolveSessionCwd(options),
         frames,
         systemPrompt,
         manifest: preparedTools.manifest,

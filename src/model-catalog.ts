@@ -138,7 +138,16 @@ export function modelFromDiscovery(info: DiscoveredClaudeModel): ClaudeCodeModel
   const id = canonicalModelId(info);
   const builtinId = id === "default" ? withoutContextSuffix(info.resolvedModel || "") : id;
   const builtin = BUILTIN_ANTHROPIC_MODELS[builtinId];
-  NATIVE_ROUTE_BY_ID.set(id, info.value);
+  const resolved = info.resolvedModel?.trim();
+  const route =
+    info.value === "default"
+      ? "default"
+      : resolved
+        ? info.value.endsWith("[1m]") && !resolved.endsWith("[1m]")
+          ? `${resolved}[1m]`
+          : resolved
+        : info.value;
+  NATIVE_ROUTE_BY_ID.set(id, route);
   NATIVE_TOOL_CHANGES_BY_ID.set(id, builtin?.compat?.supportsMidConvoToolChanges === true);
   ADAPTIVE_THINKING_BY_ID.set(id, info.supportsAdaptiveThinking === true);
   DISABLED_THINKING_BY_ID.set(

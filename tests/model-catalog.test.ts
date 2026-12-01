@@ -19,8 +19,8 @@ test("fallback catalog matches Claude Code's selectable model families", () => {
     ],
   );
   assert.equal(nativeModel("default"), "default");
-  assert.equal(nativeModel("claude-opus-5-5"), "opus[1m]");
-  assert.equal(nativeModel("claude-sonnet-5"), "sonnet");
+  assert.equal(nativeModel("claude-opus-5-5"), "claude-opus-5-5[1m]");
+  assert.equal(nativeModel("claude-sonnet-5"), "claude-sonnet-5");
   assert.equal(supportsNativeToolChanges("default"), true);
   assert.equal(supportsNativeToolChanges("claude-opus-5-5"), true);
   assert.equal(supportsNativeToolChanges("claude-fable-5-1"), true);
@@ -40,6 +40,29 @@ test("maps discovered aliases to stable canonical Pi model ids", () => {
   assert.equal(opus.id, "claude-opus-5-5");
   assert.equal(opus.name, "Claude Opus 5.5");
   assert.equal(opus.contextWindow, 1_000_000);
+  assert.equal(nativeModel("claude-opus-5-5"), "claude-opus-5-5[1m]");
+
+  const sonnet55 = modelFromDiscovery({
+    value: "sonnet[1m]",
+    resolvedModel: "claude-sonnet-5-5",
+    displayName: "Sonnet 5.5 (1M)",
+    description: "Sonnet 5.5 with 1M context",
+    supportsEffort: true,
+    supportedEffortLevels: ["low", "medium", "high"],
+    supportsAdaptiveThinking: true,
+  });
+  assert.equal(sonnet55.id, "claude-sonnet-5-5");
+  assert.equal(nativeModel("claude-sonnet-5-5"), "claude-sonnet-5-5[1m]");
+
+  const defaultModel = modelFromDiscovery({
+    value: "default",
+    resolvedModel: "claude-opus-5-5",
+    displayName: "Default",
+    description: "Recommended",
+  });
+  assert.equal(defaultModel.id, "default");
+  assert.equal(nativeModel("default"), "default");
+
   assert.deepEqual(opus.cost, { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 });
   assert.deepEqual(opus.thinkingLevelMap, {
     off: null,
@@ -59,4 +82,5 @@ test("maps discovered aliases to stable canonical Pi model ids", () => {
   });
   assert.equal(future.id, "claude-future-1");
   assert.equal(future.cost.input, 0);
+  assert.equal(nativeModel("claude-future-1"), "claude-future-1");
 });

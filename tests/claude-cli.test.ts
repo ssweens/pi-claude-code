@@ -7,6 +7,7 @@ import test from "node:test";
 import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
   cachedClaudeProcessCount,
+  captureProcess,
   closeClaudeProcesses,
   discoverClaudeModels,
   getClaudeStatus,
@@ -800,4 +801,257 @@ test("reports upstream 5xx as retryable and keeps 4xx non-retryable", async () =
   });
   assert.match(invalid.message, /Incomplete Claude Code upstream response \(status 400.*upstream said: bad request/);
   assert.equal(invalid.retryable, false);
+});
+
+test("rewriteInitialRequest handles string first prompt, Pi image scale note, media-removed pruning, date reminders, and 4-breakpoint cap", () => {
+  const frames = [
+    {
+      type: "user" as const,
+      shouldQuery: false as const,
+      message: {
+        role: "user" as const,
+        content: [
+          { type: "text", text: "/tmp/check" },
+          { type: "image", source: { type: "base64", media_type: "image/png", data: "IMG1" } },
+          { type: "text", text: "[Image: original 2000x1000, scaled to 1000x500]" },
+          { type: "image", source: { type: "base64", media_type: "image/png", data: "IMG2" } },
+        ],
+      },
+    },
+    { type: "assistant" as const, message: { role: "assistant" as const, model: "claude-sonnet-5-5", content: [{ type: "text", text: "ok" }] } },
+    { type: "user" as const, shouldQuery: false as const, message: { role: "user" as const, content: [{ type: "text", text: "next" }] } },
+    { type: "assistant" as const, message: { role: "assistant" as const, model: "claude-sonnet-5-5", content: [{ type: "text", text: "ok2" }] } },
+    { type: "user" as const, message: { role: "user" as const, content: [{ type: "text", text: "latest" }] } },
+  ];
+
+  // First user string + media removed on IMG1 + Pi scale note kept + IMG2 kept +
+  // repeated date reminder popped + changed date left uncached + 4-breakpoint cap
+  const wire = {
+    system: [
+      { type: "text", text: "header", cache_control: { type: "ephemeral", ttl: "1h" } },
+      { type: "text", text: "prompt", cache_control: { type: "ephemeral", ttl: "1h" } },
+    ],
+    tools: [
+      { name: "mcp__pi__read", description: "r", input_schema: { type: "object" }, cache_control: { type: "ephemeral", ttl: "1h" } },
+    ],
+    messages: [
+      { role: "user", content: "/tmp/check" },
+      { role: "system", content: "placeholder" },
+      { role: "assistant", content: [{ type: "text", text: "ok" }] },
+      { role: "user", content: [{ type: "text", text: "next" }] },
+      { role: "assistant", content: [{ type: "text", text: "ok2" }] },
+      { role: "user", content: [{ type: "text", text: "latest" }] },
+      {
+        role: "system",
+        content: [{ type: "text", text: "<system-reminder>\nToday's date is 2026-12-01.\n</system-reminder>", cache_control: { type: "ephemeral", ttl: "1h" } }],
+      },
+    ],
+  };
+
+  // Override wire messages[0] with array simulation for image scale & media removal
+  const wireWithMediaRemoved = {
+    ...wire,
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "/tmp/check" },
+          { type: "text", text: "[media removed: request limit.]" },
+          { type: "text", text: "[Image: original 2000x1000, scaled to 1000x500]" },
+          { type: "image", source: { type: "base64", media_type: "image/png", data: "IMG2" }, cache_control: { type: "ephemeral", ttl: "1h" } },
+        ],
+      },
+      ...wire.messages.slice(1),
+    ],
+  };
+
+  const initialSystemMessages = [
+    { role: "system", content: "# Env\nToday's date is 2026-11-30.", cache_control: { type: "ephemeral", ttl: "1h" } },
+  ];
+
+  const rewritten = JSON.parse(
+    rewriteInitialRequest(
+      Buffer.from(JSON.stringify(wireWithMediaRemoved)),
+      frames,
+      initialSystemMessages,
+    ).toString("utf8"),
+  ) as {
+    system: Array<{ cache_control?: unknown }>;
+    tools: Array<{ cache_control?: unknown }>;
+    messages: Array<{ role: string; cache_control?: unknown; content: unknown }>;
+  };
+
+  assert.deepEqual(rewritten.messages[0]?.content, [
+    { type: "text", text: "/tmp/check" },
+    { type: "text", text: "[media removed: request limit.]" },
+    { type: "text", text: "[Image: original 2000x1000, scaled to 1000x500]" },
+    { type: "image", source: { type: "base64", media_type: "image/png", data: "IMG2" } },
+  ]);
+  // Top-level cache_control cleared from messages[1]
+  assert.equal("cache_control" in rewritten.messages[1]!, false);
+  // Changed date stays at tail WITHOUT cache_control; previous user before date got capped cleanly
+  const totalMarkers = JSON.stringify(rewritten).match(/"cache_control"/g)?.length ?? 0;
+  assert.equal(totalMarkers, 4);
+  const lastMsg = rewritten.messages.at(-1)!;
+  assert.equal(lastMsg.role, "system");
+  assert.equal(JSON.stringify(lastMsg).includes("cache_control"), false);
+  const latestUser = rewritten.messages.at(-2)!;
+  assert.equal(latestUser.role, "user");
+  assert.equal(JSON.stringify(latestUser).includes("cache_control"), true);
+
+  // String first prompt check
+  const stringFirstOut = JSON.parse(
+    rewriteInitialRequest(
+      Buffer.from(JSON.stringify({ messages: [{ role: "user", content: "/tmp/foo" }] })),
+      [{ type: "user", message: { role: "user", content: [{ type: "text", text: "/tmp/foo" }] } }],
+      undefined,
+    ).toString("utf8"),
+  ) as { messages: Array<{ content: unknown }> };
+  assert.deepEqual(stringFirstOut.messages[0]?.content, [{ type: "text", text: "/tmp/foo" }]);
+});
+
+test("reports 200 SSE api_error as retryable server error and preserves consumer throws (#56, #44)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-cc-cli-errors-"));
+  const scriptPath = join(dir, "fake-claude.mjs");
+  await writeFile(
+    scriptPath,
+    `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({ loggedIn: true, authMethod: "claude.ai" }));
+  process.exit(0);
+}
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const frame = JSON.parse(line);
+  if (frame.type === "control_request") {
+    console.log(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: frame.request_id, response: { models: [] } } }));
+    continue;
+  }
+  if (frame.type !== "user") continue;
+  const res = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ messages: [frame.message] }),
+  });
+  await res.text();
+  console.log(JSON.stringify({
+    type: "result",
+    subtype: "error_during_execution",
+    is_error: true,
+    num_turns: 1,
+    uuid: frame.uuid,
+    usage: { input_tokens: 1, output_tokens: 0 },
+  }));
+  process.exit(0);
+}
+`,
+    "utf8",
+  );
+  await chmod(scriptPath, 0o755);
+
+  let mode: "api_error" | "ok" = "api_error";
+  const upstream = http.createServer(async (req, res) => {
+    for await (const _c of req);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const usage = { input_tokens: 1, output_tokens: 0 };
+    if (mode === "api_error") {
+      res.end(
+        [
+          `data: ${JSON.stringify({ type: "message_start", message: { id: "m1", role: "assistant", content: [], usage } })}\n\n`,
+          `data: ${JSON.stringify({ type: "error", error: { type: "api_error", message: "Upstream transient glitch" } })}\n\n`,
+        ].join(""),
+      );
+      return;
+    }
+    res.end(
+      [
+        `data: ${JSON.stringify({ type: "message_start", message: { id: "m2", role: "assistant", content: [], usage } })}\n\n`,
+        `data: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`,
+        `data: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hi" } })}\n\n`,
+        `data: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`,
+        `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage })}\n\n`,
+        `data: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+      ].join(""),
+    );
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const address = upstream.address();
+  assert.ok(address && typeof address !== "string");
+
+  try {
+    await assert.rejects(
+      () =>
+        runClaudeRequest({
+          upstreamUrl: `http://127.0.0.1:${address.port}`,
+          model: "claude-sonnet-5",
+          cwd: dir,
+          systemPrompt: "sys",
+          manifest: [],
+          frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "hi" }] } }],
+          extraBody: { tools: [] },
+          env: { PI_CLAUDE_CODE_COMMAND: scriptPath, ANTHROPIC_API_KEY: "sk-ant-test" },
+        }),
+      (err) =>
+        err instanceof Error &&
+        /Claude Code upstream server error.*api_error: Upstream transient glitch/u.test(err.message) &&
+        isRetryableAssistantError({ stopReason: "error", errorMessage: err.message } as AssistantMessage),
+    );
+
+    mode = "ok";
+    const sentinel = new Error("consumer blew up cleanly");
+    await assert.rejects(
+      () =>
+        runClaudeRequest({
+          upstreamUrl: `http://127.0.0.1:${address.port}`,
+          model: "claude-sonnet-5",
+          cwd: dir,
+          systemPrompt: "sys",
+          manifest: [],
+          frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "hi" }] } }],
+          extraBody: { tools: [] },
+          env: { PI_CLAUDE_CODE_COMMAND: scriptPath, ANTHROPIC_API_KEY: "sk-ant-test" },
+          onEvent: (event) => {
+            if (event.type === "content_block_delta") throw sentinel;
+          },
+        }),
+      (err) => err === sentinel,
+    );
+  } finally {
+    await closeClaudeProcesses();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("rejects non-boolean loggedIn auth status and reports captureProcess timeouts (#45)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-cc-status-"));
+  const badStatusScript = join(dir, "bad-status.mjs");
+  await writeFile(
+    badStatusScript,
+    `#!/usr/bin/env node
+if (process.argv[2] === "sleep") {
+  setTimeout(() => process.exit(0), 5_000);
+} else {
+  console.log(JSON.stringify({ loggedIn: "yes" }));
+}
+`,
+    "utf8",
+  );
+  await chmod(badStatusScript, 0o755);
+
+  try {
+    const status = await getClaudeStatus({ ...process.env, PI_CLAUDE_CODE_COMMAND: badStatusScript });
+    assert.equal(status.loggedIn, false);
+    assert.equal(status.diagnostic, true);
+    assert.match(status.detail ?? "", /unexpected auth status output/u);
+
+    await assert.rejects(
+      () => captureProcess(badStatusScript, ["sleep"], process.env as Record<string, string>, undefined, 50),
+      /timed out after 50ms/u,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

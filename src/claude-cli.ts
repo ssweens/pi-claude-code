@@ -176,18 +176,29 @@ export async function captureProcess(
   const child = spawnCommand(command, args, { env, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
+  let timedOut = false;
   child.stdout?.setEncoding("utf8");
   child.stderr?.setEncoding("utf8");
   child.stdout?.on("data", (chunk: string) => (stdout = (stdout + chunk).slice(-1_000_000)));
   child.stderr?.on("data", (chunk: string) => (stderr = (stderr + chunk).slice(-65_536)));
 
   const abort = () => killProcessTree(child);
+  const timeoutAbort = () => {
+    timedOut = true;
+    killProcessTree(child);
+  };
   signal?.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(abort, timeoutMs);
+  const timer = setTimeout(timeoutAbort, timeoutMs);
   try {
     const code = await childExit(child);
     signal?.throwIfAborted();
+    if (timedOut) throw new Error(`${command} timed out after ${timeoutMs}ms`);
     return { code, stdout, stderr };
+  } catch (error) {
+    if (timedOut && !signal?.aborted) {
+      throw new Error(`${command} timed out after ${timeoutMs}ms`, { cause: error });
+    }
+    throw error;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", abort);
@@ -242,7 +253,7 @@ export async function getClaudeStatus(
   }
 
   const payload = statusPayload(result.stdout);
-  if (!payload) {
+  if (!payload || typeof payload.loggedIn !== "boolean") {
     // A launch or CLI failure must not masquerade as a logged-out account.
     const output = outputTail(result.stdout) || outputTail(result.stderr) || "(no output)";
     return {
@@ -257,7 +268,7 @@ export async function getClaudeStatus(
 
   // Claude Code reports a logout as JSON with `loggedIn: false`, sometimes with
   // a non-zero exit code. Only a JSON payload is authoritative for login state.
-  const loggedIn = payload.loggedIn === true;
+  const loggedIn = payload.loggedIn;
   const plan = typeof payload.subscriptionType === "string" ? payload.subscriptionType : undefined;
   return {
     available: true,
@@ -588,6 +599,7 @@ function processEnvironment(
     DISABLE_FEEDBACK_COMMAND: "1",
     CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
     CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+    CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
     // Claude Code would add these as reminders to user messages and tool
     // results. The relay also strips anything else it adds there.
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
@@ -596,6 +608,7 @@ function processEnvironment(
     DISABLE_AUTO_COMPACT: "1",
     DISABLE_COMPACT: "1",
     CLAUDE_CODE_TOTAL_TOKENS_REMINDER: "off",
+    CLAUDE_CODE_SILENT_TURN_REMINDER: "off",
     DISABLE_ERROR_REPORTING: "1",
   });
   // These flags also disable the feature flags that unlock Claude Code's served
@@ -650,6 +663,7 @@ function withoutCacheControl(value: unknown): unknown {
 interface NativeRequestMessage {
   role?: string;
   content?: unknown;
+  cache_control?: unknown;
 }
 
 function requestMessages(body: Buffer | undefined): NativeRequestMessage[] | undefined {
@@ -690,7 +704,95 @@ function contentText(content: unknown): string {
     .join("");
 }
 
+const DATE_REMINDER_PATTERN = /^Today's date is \d{4}-\d{2}-\d{2}\.?$/u;
+const MAX_CACHE_BREAKPOINTS = 4;
+
+function stripSystemReminderWrapper(text: string): string {
+  const trimmed = text.trim();
+  const match = /^<system-reminder>\s*([\s\S]*?)\s*<\/system-reminder>$/u.exec(trimmed);
+  return (match ? match[1]! : trimmed).trim();
+}
+
+function isDateReminderMessage(message: NativeRequestMessage): boolean {
+  return message.role === "system" && DATE_REMINDER_PATTERN.test(stripSystemReminderWrapper(contentText(message.content)));
+}
+
+function isMediaRemovedNote(block: unknown): boolean {
+  return (
+    isBlock(block) &&
+    block.type === "text" &&
+    typeof block.text === "string" &&
+    block.text.startsWith("[media removed:")
+  );
+}
+
+function countImageBlocks(blocks: unknown[], start = 0): number {
+  let count = 0;
+  for (let index = start; index < blocks.length; index++) {
+    const block = blocks[index];
+    if (isBlock(block) && block.type === "image") count += 1;
+  }
+  return count;
+}
+
+function clearMessageCacheControl(message: NativeRequestMessage): void {
+  delete message.cache_control;
+  message.content = withoutCacheControl(message.content);
+}
+
+function hasCacheControl(message: NativeRequestMessage): boolean {
+  if ("cache_control" in message && message.cache_control !== undefined) return true;
+  if (!Array.isArray(message.content)) return false;
+  return message.content.some((block) => !!block && typeof block === "object" && "cache_control" in block);
+}
+
+function collectCacheMarkers(value: unknown, target: Array<Record<string, unknown>>): void {
+  if (!value || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) collectCacheMarkers(item, target);
+    return;
+  }
+  const record = value as Record<string, unknown>;
+  if ("cache_control" in record && record.cache_control !== undefined) target.push(record);
+  if ("content" in record) collectCacheMarkers(record.content, target);
+}
+
+function capCacheBreakpoints(payload: {
+  messages?: NativeRequestMessage[];
+  system?: unknown;
+  tools?: unknown;
+}): void {
+  const systemMarkers: Array<Record<string, unknown>> = [];
+  const toolMarkers: Array<Record<string, unknown>> = [];
+  const messageMarkers: Array<Record<string, unknown>> = [];
+  collectCacheMarkers(payload.system, systemMarkers);
+  collectCacheMarkers(payload.tools, toolMarkers);
+  for (const message of payload.messages ?? []) collectCacheMarkers(message, messageMarkers);
+
+  let total = systemMarkers.length + toolMarkers.length + messageMarkers.length;
+  if (total <= MAX_CACHE_BREAKPOINTS) return;
+
+  // Drop lower-priority breakpoints first so static system/tools prefixes and
+  // the conversation tail cache cleanly without tripping Anthropic's 4-block cap (#76).
+  const dropLists: Array<Array<Record<string, unknown>>> = [
+    messageMarkers.slice(0, -1),
+    toolMarkers.slice(0, -1),
+    messageMarkers.slice(-1),
+    toolMarkers.slice(-1),
+    systemMarkers.slice(0, -1).reverse(),
+    systemMarkers.slice(-1),
+  ];
+  for (const list of dropLists) {
+    for (const block of list) {
+      if (total <= MAX_CACHE_BREAKPOINTS) return;
+      delete block.cache_control;
+      total -= 1;
+    }
+  }
+}
+
 function setCacheBreakpoint(message: NativeRequestMessage): void {
+  delete message.cache_control;
   if (typeof message.content === "string") {
     message.content = [
       { type: "text", text: message.content, cache_control: { type: "ephemeral", ttl: "1h" } },
@@ -710,21 +812,47 @@ function setCacheBreakpoint(message: NativeRequestMessage): void {
 }
 
 function setReplayCacheBreakpoints(messages: NativeRequestMessage[]): void {
+  if (messages.length === 0) return;
   const userIndexes = messages
     .map((message, index) => (message.role === "user" ? index : -1))
     .filter((index) => index >= 0);
-  if (userIndexes.length >= 3) {
-    // Claude permits four cache breakpoints. Its two system-prompt markers
-    // consume half of them, so once a prior queried user exists, move the
-    // native environment marker to that exact previous query boundary. This
-    // avoids relying on automatic lookback (notably unreliable with images).
-    for (const message of messages) {
-      if (message.role === "system") message.content = withoutCacheControl(message.content);
+  let finalIndex = messages.findLastIndex((message) => !isDateReminderMessage(message));
+  if (finalIndex < 0) finalIndex = messages.length - 1;
+
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index]!;
+    if (isDateReminderMessage(message) || index === finalIndex) {
+      clearMessageCacheControl(message);
     }
-    setCacheBreakpoint(messages[userIndexes.at(-2)!]!);
   }
-  const final = messages.at(-1);
-  if (final) setCacheBreakpoint(final);
+
+  if (userIndexes.length >= 3) {
+    // Claude permits four cache breakpoints across the request. Move message
+    // markers off historical system messages onto the previous query boundary
+    // and the final non-date message (#35, #76).
+    for (const message of messages) {
+      clearMessageCacheControl(message);
+    }
+    const previousQueryIndex = userIndexes.at(-2)!;
+    if (previousQueryIndex !== finalIndex) setCacheBreakpoint(messages[previousQueryIndex]!);
+  } else {
+    // Keep at most one earlier system breakpoint before finalIndex so messages
+    // themselves never contribute more than two markers (#76).
+    let keptEarlySystem = false;
+    for (let index = 0; index < finalIndex; index++) {
+      const message = messages[index]!;
+      if (message.role === "system" && hasCacheControl(message) && !keptEarlySystem) {
+        keptEarlySystem = true;
+      } else {
+        clearMessageCacheControl(message);
+      }
+    }
+  }
+
+  for (let index = finalIndex + 1; index < messages.length; index++) {
+    clearMessageCacheControl(messages[index]!);
+  }
+  setCacheBreakpoint(messages[finalIndex]!);
 }
 
 type ContentBlock = Record<string, unknown>;
@@ -754,8 +882,27 @@ function isImageScaleNote(block: unknown): boolean {
 function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: string): unknown[] {
   const output: unknown[] = [];
   let cursor = 0;
-  for (const block of canonical) {
+  let sawMediaRemoved = false;
+  for (let blockIndex = 0; blockIndex < canonical.length; blockIndex++) {
+    const block = canonical[blockIndex];
     if (!isBlock(block)) throw new Error(`Claude Code request has an invalid canonical block in ${where}`);
+
+    if (block.type === "image") {
+      const canonicalImagesRemaining = countImageBlocks(canonical, blockIndex);
+      const wireImagesRemaining = countImageBlocks(wire, cursor);
+      const mediaIdx = wire.findIndex(
+        (candidate, position) => position >= cursor && isMediaRemovedNote(candidate),
+      );
+      if (wireImagesRemaining < canonicalImagesRemaining && (mediaIdx >= 0 || sawMediaRemoved)) {
+        if (mediaIdx >= 0) {
+          sawMediaRemoved = true;
+          output.push(withoutCacheControl(wire[mediaIdx]));
+          cursor = mediaIdx + 1;
+        }
+        continue;
+      }
+    }
+
     const index = wire.findIndex(
       (candidate, position) =>
         position >= cursor &&
@@ -769,9 +916,17 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
 
     if (block.type === "image") {
       output.push(withoutCacheControl(native));
-      if (isImageScaleNote(wire[cursor])) output.push(withoutCacheControl(wire[cursor++]));
-    } else if (block.type === "tool_result" && Array.isArray(block.content) && Array.isArray(native.content)) {
-      output.push({ ...structuredClone(block), content: alignCanonicalContent(block.content, native.content, where) });
+      if (isImageScaleNote(wire[cursor]) && !isImageScaleNote(canonical[blockIndex + 1])) {
+        output.push(withoutCacheControl(wire[cursor++]));
+      }
+    } else if (block.type === "tool_result" && Array.isArray(block.content)) {
+      if (Array.isArray(native.content)) {
+        output.push({ ...structuredClone(block), content: alignCanonicalContent(block.content, native.content, where) });
+      } else if (typeof native.content === "string" && native.content.startsWith("[media removed:")) {
+        output.push({ ...structuredClone(block), content: native.content });
+      } else {
+        output.push(structuredClone(block));
+      }
     } else {
       output.push(structuredClone(block));
     }
@@ -856,9 +1011,13 @@ export function rewriteInitialRequest(
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
     system?: unknown;
+    tools?: unknown;
   };
   let messages = payload.messages;
   const first = messages?.[0];
+  if (first?.role === "user" && typeof first.content === "string") {
+    first.content = [{ type: "text", text: first.content }];
+  }
   if (first?.role !== "user" || !Array.isArray(first.content)) {
     throw new Error("Claude Code request is missing its initial user message");
   }
@@ -874,7 +1033,10 @@ export function rewriteInitialRequest(
       .join("\n");
     while (messages.at(-1)?.role === "system") {
       const trailingText = contentText(messages.at(-1)?.content);
-      if (!trailingText || !initialText.includes(trailingText)) break;
+      const unwrapped = stripSystemReminderWrapper(trailingText);
+      if (!trailingText || (!initialText.includes(trailingText) && !(unwrapped && initialText.includes(unwrapped)))) {
+        break;
+      }
       messages.pop();
     }
   }
@@ -884,7 +1046,10 @@ export function rewriteInitialRequest(
     payload.messages = messages;
     normalizeLeadingSystemCache(payload.system);
   }
-  if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
+  if (initialSystemMessages?.length || nativeSystemInjections) {
+    setReplayCacheBreakpoints(messages!);
+  }
+  capCacheBreakpoints(payload);
 
   return Buffer.from(JSON.stringify(payload));
 }
@@ -917,9 +1082,16 @@ function frameHistoryHash(frames: NativeFrame[]): string {
   return digest(
     frames.map((frame) => ({
       type: frame.type,
-      message: frame.message,
+      message: {
+        role: frame.message.role,
+        content: frame.message.content,
+      },
     })),
   );
+}
+
+function isRetryableStreamErrorType(errorType: string | undefined): boolean {
+  return errorType === "overloaded_error" || errorType === "api_error" || errorType === "rate_limit_error";
 }
 
 function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
@@ -946,23 +1118,39 @@ class ClaudeProcess {
   busy = false;
   readonly createdAt = Date.now();
   lastUsed = this.createdAt;
+  readonly fingerprint: string;
 
   private tipHash?: string;
   private expiryTimer?: NodeJS.Timeout;
   private closed = false;
   private delivered = false;
   private stderr = "";
+  private readonly root: string;
+  private readonly child: ChildProcess;
+  private readonly relay: TurnRelay;
+  private readonly queue: AsyncQueue<NativeOutputEvent>;
+  private readonly readTask: Promise<void>;
+  private readonly exitOutcome: Promise<{ code?: number; error?: Error }>;
+  private readonly timeoutMs: number;
 
   private constructor(
-    readonly fingerprint: string,
-    private readonly root: string,
-    private readonly child: ChildProcess,
-    private readonly relay: TurnRelay,
-    private readonly queue: AsyncQueue<NativeOutputEvent>,
-    private readonly readTask: Promise<void>,
-    private readonly exitOutcome: Promise<{ code?: number; error?: Error }>,
-    private readonly timeoutMs: number,
+    fingerprint: string,
+    root: string,
+    child: ChildProcess,
+    relay: TurnRelay,
+    queue: AsyncQueue<NativeOutputEvent>,
+    readTask: Promise<void>,
+    exitOutcome: Promise<{ code?: number; error?: Error }>,
+    timeoutMs: number,
   ) {
+    this.fingerprint = fingerprint;
+    this.root = root;
+    this.child = child;
+    this.relay = relay;
+    this.queue = queue;
+    this.readTask = readTask;
+    this.exitOutcome = exitOutcome;
+    this.timeoutMs = timeoutMs;
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => (this.stderr = (this.stderr + chunk).slice(-65_536)));
   }
@@ -1118,11 +1306,18 @@ class ClaudeProcess {
     input.signal?.throwIfAborted();
 
     let sawMessageStop = false;
+    let consumerError: unknown;
     this.delivered = false;
     const deliver = (event: AnthropicStreamEvent) => {
       this.delivered = true;
       if (event.type === "message_stop") sawMessageStop = true;
-      input.onEvent?.(event);
+      try {
+        input.onEvent?.(event);
+      } catch (error) {
+        consumerError ??= error;
+        this.relay.abort();
+        this.closeNow();
+      }
     };
     this.relay.beginTurn(
       deliver,
@@ -1180,6 +1375,7 @@ class ClaudeProcess {
         }
       }
       await this.relay.settled();
+      if (consumerError !== undefined) throw consumerError;
       input.signal?.throwIfAborted();
 
       let message: NativeMessage | undefined;
@@ -1200,8 +1396,12 @@ class ClaudeProcess {
             // The connection to Anthropic failed before any response status.
             throw new Error(`Claude Code upstream connection lost before a response (${detail})`);
           }
-          if (this.relay.status !== undefined && this.relay.status >= 500) {
-            // 5xx such as 529 (overloaded) are transient regardless of the body.
+          if (
+            (this.relay.status !== undefined && this.relay.status >= 500) ||
+            isRetryableStreamErrorType(this.relay.capture.errorType)
+          ) {
+            // 5xx and transient SSE error events (overloaded_error, api_error,
+            // rate_limit_error) in a 200 stream are retryable regardless of text.
             throw new Error(`Claude Code upstream server error (${detail})`);
           }
           throw new Error(`Incomplete Claude Code upstream response (${detail})`);
@@ -1253,6 +1453,9 @@ class ClaudeProcess {
           input.initialSystemMessages ?? deriveInitialSystemMessages(this.relay.originalRequestBody),
         rateLimit,
       };
+    } catch (error) {
+      if (consumerError !== undefined) throw consumerError;
+      throw error;
     } finally {
       input.signal?.removeEventListener("abort", abort);
       this.relay.finishTurn();

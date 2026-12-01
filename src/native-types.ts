@@ -20,6 +20,7 @@ export interface NativeUsage extends JsonRecord {
 export interface NativeMessage extends JsonRecord {
   id?: string;
   role: "assistant";
+  model?: string;
   content: NativeContentBlock[];
   usage?: NativeUsage;
   stop_reason?: string | null;
@@ -36,6 +37,7 @@ export interface NativeFrame {
   type: "user" | "assistant";
   message: {
     role: "user" | "assistant";
+    model?: string;
     content: unknown[];
   };
   shouldQuery?: false;

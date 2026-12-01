@@ -114,7 +114,67 @@ test("surfaces an error event from an otherwise successful SSE stream", async ()
     await relay.settled();
 
     assert.equal(relay.capture.complete, false);
+    assert.equal(relay.capture.errorType, "overloaded_error");
     assert.equal(relay.errorText(), "overloaded_error: Overloaded");
+  } finally {
+    await relay.close();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});
+
+test("adds per-turn-control beta when outbound system messages carry output_config", async () => {
+  const upstreamBetas: string[] = [];
+  const upstream = http.createServer(async (request, response) => {
+    for await (const _chunk of request);
+    upstreamBetas.push(String(request.headers["anthropic-beta"] ?? ""));
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    const usage = { input_tokens: 1, output_tokens: 1 };
+    response.end(
+      [
+        { type: "message_start", message: { id: "m1", role: "assistant", content: [], usage } },
+        { type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
+        { type: "message_stop" },
+      ]
+        .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+        .join(""),
+    );
+  });
+  const upstreamPort = await listen(upstream);
+  const relay = new TurnRelay(`http://127.0.0.1:${upstreamPort}`, 5_000);
+
+  try {
+    const baseUrl = await relay.start();
+    const first = await fetch(`${baseUrl}/v1/messages`, {
+      method: "POST",
+      headers: { "anthropic-beta": "claude-code-20250219" },
+      body: JSON.stringify({
+        messages: [
+          { role: "user", content: "q1" },
+          { role: "system", content: "# Env", output_config: { effort: "high" } },
+        ],
+      }),
+    });
+    assert.equal(first.status, 200);
+    await first.text();
+    await relay.settled();
+    assert.equal(upstreamBetas[0], "claude-code-20250219,per-turn-control-2026-07-01");
+
+    relay.finishTurn();
+    relay.beginTurn();
+    const second = await fetch(`${baseUrl}/v1/messages`, {
+      method: "POST",
+      headers: { "anthropic-beta": "mid-conversation-output-config-2026-07-01" },
+      body: JSON.stringify({
+        messages: [
+          { role: "user", content: "q1" },
+          { role: "system", content: "# Env", output_config: { effort: "low" } },
+        ],
+      }),
+    });
+    assert.equal(second.status, 200);
+    await second.text();
+    await relay.settled();
+    assert.equal(upstreamBetas[1], "mid-conversation-output-config-2026-07-01");
   } finally {
     await relay.close();
     await new Promise<void>((resolve) => upstream.close(() => resolve()));
